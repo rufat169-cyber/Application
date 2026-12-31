@@ -7,8 +7,10 @@
 <title>Мостик</title>
 <style>
 *{box-sizing:border-box}
+[hidden]{display:none!important}
 body{margin:0;font:17px system-ui;background:#faf6ef;color:#2b2320}
 header{position:sticky;top:0;background:#d9572b;color:#fff;
+ overflow-wrap:anywhere;
  padding:calc(12px + env(safe-area-inset-top)) 16px 12px}
 .row{padding:14px 16px;border-bottom:1px solid #e6dccd}
 .row small{display:block;opacity:.6;white-space:nowrap;
@@ -18,14 +20,20 @@ header{position:sticky;top:0;background:#d9572b;color:#fff;
  width:fit-content;max-width:80%;white-space:pre-wrap;
  overflow-wrap:anywhere}
 .me{margin-left:auto;background:#ffd9a8}
-form{position:fixed;bottom:0;left:0;right:0;display:flex;gap:8px;
+#form{position:fixed;bottom:0;left:0;right:0;display:flex;gap:8px;
  padding:10px 10px calc(10px + env(safe-area-inset-bottom));
  background:#efe6d8}
-form[hidden]{display:none}
 input{flex:1;min-width:0;font-size:17px;padding:10px;
  border:0;border-radius:8px}
 button{font-size:17px;border:0;border-radius:8px;
  padding:10px 14px;background:#d9572b;color:#fff}
+#lock{position:fixed;inset:0;z-index:10;background:#faf6ef;
+ display:flex;flex-direction:column;align-items:center;
+ justify-content:center;gap:24px;touch-action:manipulation}
+#dots{font-size:34px;letter-spacing:12px}
+#keys{display:grid;grid-template-columns:repeat(3,76px);gap:14px}
+#keys button{height:64px;font-size:26px}
+#forgot{background:none;color:#a33d18}
 </style>
 </head>
 <body>
@@ -33,11 +41,16 @@ button{font-size:17px;border:0;border-radius:8px;
 <div id="main"></div>
 <form id="form" hidden><input id="inp"><button>OK</button></form>
 
-<script type="module">
-import { Client, StorageLocalStorage } from
- "https://cdn.jsdelivr.net/npm/@mtkruto/browser@0.208.0/esm/mod.js";
+<div id="lock">
+  <div id="lockText">Загрузка…</div>
+  <div id="dots">○○○○</div>
+  <div id="keys"></div>
+  <button id="forgot" hidden>Забыли PIN?</button>
+</div>
 
+<script type="module">
 const $ = id => document.getElementById(id);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 let client, current = null, onSubmit = null;
 
 const fail = e => {
@@ -45,6 +58,134 @@ const fail = e => {
   $("head").textContent = "Ошибка: " + (e?.message || e);
 };
 
+/* ---------- PIN ---------- */
+let digits = "", onPin = null, locked = false, hiddenAt = 0;
+
+const drawDots = () => {
+  $("dots").textContent =
+    "●".repeat(digits.length) + "○".repeat(4 - digits.length);
+};
+
+for (const k of ["1","2","3","4","5","6","7","8","9","","0","⌫"]) {
+  const b = document.createElement("button");
+  b.textContent = k;
+  if (!k) b.style.visibility = "hidden";
+  b.onclick = () => {
+    if (!onPin) return;
+    digits = k === "⌫" ? digits.slice(0, -1) : digits + k;
+    drawDots();
+    if (digits.length === 4) {
+      const done = onPin, value = digits;
+      onPin = null;
+      setTimeout(() => { digits = ""; drawDots(); done(value); }, 120);
+    }
+  };
+  $("keys").append(b);
+}
+
+function askPin(text) {
+  $("lockText").textContent = text;
+  digits = "";
+  drawDots();
+  return new Promise(r => { onPin = r; });
+}
+
+async function pinHash(pin, salt) {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw", enc.encode(pin), "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", hash: "SHA-256",
+      salt: enc.encode(salt), iterations: 200000 }, key, 256);
+  return [...new Uint8Array(bits)].join(",");
+}
+
+async function unlock() {
+  if (locked) return;
+  locked = true;
+  $("lock").hidden = false;
+  const saved = localStorage.getItem("pin_hash");
+  $("forgot").hidden = !saved;
+
+  if (!saved) {
+    let text = "Придумайте PIN";
+    while (true) {
+      const a = await askPin(text);
+      const b = await askPin("Повторите PIN");
+      if (a === b) {
+        const salt = crypto.randomUUID();
+        localStorage.setItem("pin_salt", salt);
+        localStorage.setItem("pin_hash", await pinHash(a, salt));
+        break;
+      }
+      text = "Не совпало. Придумайте PIN";
+    }
+  } else {
+    let text = "Введите PIN";
+    while (true) {
+      let left;
+      while ((left = Number(localStorage.getItem("pin_until")) - Date.now()) > 0) {
+        $("lockText").textContent =
+          "Подождите " + Math.ceil(left / 1000) + " с";
+        await sleep(500);
+      }
+      const p = await askPin(text);
+      const h = await pinHash(p, localStorage.getItem("pin_salt"));
+      if (h === saved) {
+        localStorage.removeItem("pin_tries");
+        break;
+      }
+      const tries = Number(localStorage.getItem("pin_tries")) + 1;
+      localStorage.setItem("pin_tries", tries);
+      if (tries % 5 === 0) {
+        localStorage.setItem("pin_until", Date.now() + 30000);
+      }
+      text = "Неверный PIN";
+    }
+  }
+  $("lock").hidden = true;
+  locked = false;
+}
+
+$("forgot").onclick = () => {
+  if (confirm("Сбросить PIN? Придётся заново войти в Telegram.")) {
+    localStorage.clear();
+    location.reload();
+  }
+};
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) hiddenAt = Date.now();
+  else if (hiddenAt && Date.now() - hiddenAt > 60000) unlock().catch(fail);
+});
+
+/* ---------- Библиотека ---------- */
+async function loadLib() {
+  const urls = [
+    "https://cdn.jsdelivr.net/npm/@mtkruto/browser@0.217.0/esm/mod.js",
+    "https://esm.sh/@mtkruto/browser@0.217.0",
+    "https://cdn.jsdelivr.net/npm/@mtkruto/browser@0.217.0/+esm",
+    "https://cdn.jsdelivr.net/npm/@mtkruto/browser/esm/mod.js"
+  ];
+  const errors = [];
+  for (let i = 0; i < urls.length; i++) {
+    $("head").textContent =
+      `Загрузка библиотеки, попытка ${i + 1} из ${urls.length}…`;
+    try {
+      const lib = await Promise.race([
+        import(urls[i]),
+        sleep(40000).then(() => { throw new Error("нет ответа 40 с"); })
+      ]);
+      if (lib.Client && lib.StorageLocalStorage) return lib;
+      throw new Error("нет нужных классов");
+    } catch (e) {
+      errors.push(`${i + 1}) ${e?.message || e}`);
+    }
+  }
+  throw new Error("библиотека не загрузилась. " + errors.join("; "));
+}
+
+/* ---------- Чаты ---------- */
 $("form").onsubmit = e => {
   e.preventDefault();
   const v = $("inp").value.trim();
@@ -62,6 +203,7 @@ function ask(label, type = "text") {
       onSubmit = null;
       $("form").hidden = true;
       $("inp").type = "text";
+      $("head").textContent = "Подождите…";
       done(v);
     };
   });
@@ -110,14 +252,18 @@ async function loadMessages() {
   $("main").replaceChildren(
     ...[...list].sort((a, b) => a.id - b.id).map(m => {
       const el = document.createElement("div");
-      el.className = "m" + ((m.isOutgoing ?? m.out) ? " me" : "");
+      el.className = "m" + (m.isOutgoing ? " me" : "");
       el.textContent = m.text || m.caption || "[вложение]";
       return el;
     }));
   scrollTo(0, document.body.scrollHeight);
 }
 
+/* ---------- Запуск ---------- */
 async function run() {
+  await unlock();
+  const { Client, StorageLocalStorage } = await loadLib();
+
   let id = localStorage.getItem("api_id");
   let hash = localStorage.getItem("api_hash");
   if (!id || !hash) {
@@ -126,14 +272,15 @@ async function run() {
     localStorage.setItem("api_id", id);
     localStorage.setItem("api_hash", hash);
   }
-  $("head").textContent = "Подключение…";
+  $("head").textContent = "Подключение к Telegram…";
   client = new Client({
     storage: new StorageLocalStorage("mostik"),
     apiId: Number(id),
     apiHash: hash
   });
+  let ready = false;
   client.on("message", async (ctx, next) => {
-    (current ? loadMessages() : showChats()).catch(fail);
+    if (ready) (current ? loadMessages() : showChats()).catch(fail);
     await next();
   });
   await client.start({
@@ -141,6 +288,7 @@ async function run() {
     code: () => ask("Код из Telegram"),
     password: () => ask("Пароль 2FA", "password")
   });
+  ready = true;
   await showChats();
 }
 run().catch(fail);
