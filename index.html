@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Мостик</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font:17px system-ui;background:#faf6ef;color:#2b2320}
+header{position:sticky;top:0;background:#d9572b;color:#fff;
+ padding:calc(12px + env(safe-area-inset-top)) 16px 12px}
+.row{padding:14px 16px;border-bottom:1px solid #e6dccd}
+.row small{display:block;opacity:.6;white-space:nowrap;
+ overflow:hidden;text-overflow:ellipsis}
+#main{padding-bottom:100px}
+.m{margin:8px 12px;padding:10px 14px;border-radius:8px;background:#fff;
+ width:fit-content;max-width:80%;white-space:pre-wrap;
+ overflow-wrap:anywhere}
+.me{margin-left:auto;background:#ffd9a8}
+form{position:fixed;bottom:0;left:0;right:0;display:flex;gap:8px;
+ padding:10px 10px calc(10px + env(safe-area-inset-bottom));
+ background:#efe6d8}
+form[hidden]{display:none}
+input{flex:1;min-width:0;font-size:17px;padding:10px;
+ border:0;border-radius:8px}
+button{font-size:17px;border:0;border-radius:8px;
+ padding:10px 14px;background:#d9572b;color:#fff}
+</style>
+</head>
+<body>
+<header id="head">Мостик</header>
+<div id="main"></div>
+<form id="form" hidden><input id="inp"><button>OK</button></form>
+
+<script type="module">
+import { Client, StorageLocalStorage } from
+ "https://cdn.jsdelivr.net/npm/@mtkruto/browser@0.208.0/esm/mod.js";
+
+const $ = id => document.getElementById(id);
+let client, current = null, onSubmit = null;
+
+const fail = e => {
+  console.error(e);
+  $("head").textContent = "Ошибка: " + (e?.message || e);
+};
+
+$("form").onsubmit = e => {
+  e.preventDefault();
+  const v = $("inp").value.trim();
+  if (!v || !onSubmit) return;
+  $("inp").value = "";
+  Promise.resolve(onSubmit(v)).catch(fail);
+};
+
+function ask(label, type = "text") {
+  $("head").textContent = label;
+  $("inp").type = type;
+  $("form").hidden = false;
+  return new Promise(done => {
+    onSubmit = v => {
+      onSubmit = null;
+      $("form").hidden = true;
+      $("inp").type = "text";
+      done(v);
+    };
+  });
+}
+
+const nameOf = c => c.title ||
+  [c.firstName, c.lastName].filter(Boolean).join(" ") || "Чат";
+
+async function showChats() {
+  current = null;
+  $("form").hidden = true;
+  $("head").textContent = "Чаты";
+  $("head").onclick = null;
+  const items = await client.getChats();
+  if (current) return;
+  $("main").replaceChildren(...items.filter(i => i.chat).map(i => {
+    const row = document.createElement("div");
+    const last = document.createElement("small");
+    row.className = "row";
+    row.textContent = nameOf(i.chat);
+    last.textContent = i.lastMessage?.text || "[вложение]";
+    row.append(last);
+    row.onclick = () => openChat(i.chat).catch(fail);
+    return row;
+  }));
+}
+
+async function openChat(chat) {
+  current = chat;
+  $("head").textContent = "‹ " + nameOf(chat);
+  $("head").onclick = () => showChats().catch(fail);
+  $("main").replaceChildren();
+  $("form").hidden = false;
+  onSubmit = async text => {
+    await client.sendMessage(chat.id, text);
+    await loadMessages();
+  };
+  await loadMessages();
+}
+
+async function loadMessages() {
+  const chat = current;
+  if (!chat) return;
+  const list = await client.getHistory(chat.id, { limit: 50 });
+  if (current?.id !== chat.id) return;
+  $("main").replaceChildren(
+    ...[...list].sort((a, b) => a.id - b.id).map(m => {
+      const el = document.createElement("div");
+      el.className = "m" + ((m.isOutgoing ?? m.out) ? " me" : "");
+      el.textContent = m.text || m.caption || "[вложение]";
+      return el;
+    }));
+  scrollTo(0, document.body.scrollHeight);
+}
+
+async function run() {
+  let id = localStorage.getItem("api_id");
+  let hash = localStorage.getItem("api_hash");
+  if (!id || !hash) {
+    id = await ask("Введите api_id");
+    hash = await ask("Введите api_hash");
+    localStorage.setItem("api_id", id);
+    localStorage.setItem("api_hash", hash);
+  }
+  $("head").textContent = "Подключение…";
+  client = new Client({
+    storage: new StorageLocalStorage("mostik"),
+    apiId: Number(id),
+    apiHash: hash
+  });
+  client.on("message", async (ctx, next) => {
+    (current ? loadMessages() : showChats()).catch(fail);
+    await next();
+  });
+  await client.start({
+    phone: () => ask("Телефон с кодом страны"),
+    code: () => ask("Код из Telegram"),
+    password: () => ask("Пароль 2FA", "password")
+  });
+  await showChats();
+}
+run().catch(fail);
+</script>
+</body>
+</html>
